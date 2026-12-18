@@ -31,10 +31,12 @@ module applibrary
     public :: split_commandline_into_args
 
     public :: trim, &
-              index
+                index, &
+                unquoted
 
     interface
         subroutine exit_x(context)
+            implicit none
             class(*), intent(inout) :: context
         end subroutine
     end interface
@@ -47,8 +49,8 @@ module applibrary
         procedure, private, pass(lhs) :: argument_assign_character
         procedure, private, pass(rhs) :: character_assign_argument
         generic :: assignment(=)      => argument_assign_argument,      &  
-                                         argument_assign_character,     &
-                                         character_assign_argument
+                                            argument_assign_character,     &
+                                            character_assign_argument
         procedure, private, pass(dtv) :: argument_read_formatted
         procedure, private, pass(dtv) :: argument_write_formatted
         procedure, private, pass(dtv) :: argument_read_unformatted !! Unformatted input.
@@ -58,7 +60,7 @@ module applibrary
         generic :: read (unformatted) => argument_read_unformatted
         generic :: write (unformatted)=> argument_write_unformatted
     end type
-    
+
     type, public :: application
         private
         character(:), allocatable           :: username_
@@ -84,7 +86,7 @@ module applibrary
     interface trim
         module procedure :: argument_trim
     end interface
-    
+
     interface index
         module procedure :: argument_index
     end interface
@@ -136,7 +138,7 @@ module applibrary
         call app_finalize(this)
 
         if (present(code)) then
-            error stop code
+            stop code, quiet=.true.
         else
             stop 0
         end if
@@ -150,7 +152,7 @@ module applibrary
         nullify(this%context_); this%context_ => context
         nullify(this%onexit_); this%onexit_ => event
     end subroutine
-    
+
     subroutine app_finalize(this)
         type(application), intent(inout) :: this
         
@@ -342,14 +344,14 @@ module applibrary
 
         lhs = rhs%chars
     end subroutine
-    
+
     function argument_trim(str) result(res)
         class(argument), intent(in) :: str
         character(:), allocatable   :: res
         
         res = trim(str%chars)
     end function
-    
+
     integer function argument_index(str, substr, back) result(res)
         type(argument), intent(in)      :: str
         character(*), intent(in)        :: substr
@@ -357,7 +359,7 @@ module applibrary
         
         res = index(str%chars, substr, back)
     end function
-    
+
     subroutine argument_write_formatted(dtv, unit, iotype, v_list, iostat, iomsg)
         class(argument), intent(in) :: dtv !< The argument.
         integer, intent(in)         :: unit !< Logical unit.
@@ -372,7 +374,7 @@ module applibrary
             write (unit, '(A)', iostat=iostat, iomsg=iomsg) ''
         end if
     end subroutine
-    
+
     subroutine argument_read_formatted(dtv, unit, iotype, v_list, iostat, iomsg)
         class(argument), intent(inout)    :: dtv !< The argument.
         integer, intent(in)             :: unit !< Logical unit.
@@ -403,20 +405,31 @@ module applibrary
         allocate(character(len=n) :: buffer)
         read (unit, iostat=iostat, iomsg=iomsg) buffer
         dtv%chars = buffer
-      end subroutine
-  
-      subroutine argument_write_unformatted(dtv, unit, iostat, iomsg)
-          class(argument), intent(in)   :: dtv !! The argument.
-          integer, intent(in)           :: unit !! Logical unit.
-          integer, intent(out)          :: iostat !! IO status code.
-          character(*), intent(inout)   :: iomsg !! IO status message.
-  
-          if (allocated(dtv%chars)) then
-              write (unit, iostat=iostat, iomsg=iomsg) dtv%chars
-          else
-              write (unit, iostat=iostat, iomsg=iomsg) ''
-          end if
-      end subroutine
+        end subroutine
+
+        subroutine argument_write_unformatted(dtv, unit, iostat, iomsg)
+            class(argument), intent(in)   :: dtv !! The argument.
+            integer, intent(in)           :: unit !! Logical unit.
+            integer, intent(out)          :: iostat !! IO status code.
+            character(*), intent(inout)   :: iomsg !! IO status message.
+
+            if (allocated(dtv%chars)) then
+                write (unit, iostat=iostat, iomsg=iomsg) dtv%chars
+            else
+                write (unit, iostat=iostat, iomsg=iomsg) ''
+            end if
+        end subroutine
+
+    !> s without the double quotes around it (app.inc leaves them in the
+    !! arguments it splits).
+    pure function unquoted(s) result(t)
+        character(*), intent(in) :: s
+        character(:), allocatable :: t
+        t = s
+        if (len(t) >= 2) then
+            if (t(1:1) == '"' .and. t(len(t):len(t)) == '"') t = t(2:len(t) - 1)
+        end if
+    end function
 end module
 
 #define console(name) \
