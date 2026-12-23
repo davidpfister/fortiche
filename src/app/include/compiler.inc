@@ -54,7 +54,7 @@
 #elif defined (NAGFOR)
 #define _COMPILER_NAME "NAG"
 #elif defined (__PGI)
-#if defined (__NVCOMPILER]
+#if defined (__NVCOMPILER)
 #define _COMPILER_NAME "NVHPC"
 #else
 #define _COMPILER_NAME "PGI"
@@ -63,6 +63,6 @@
 #define _COMPILER_NAME "NVHPC"
 #elif defined (_CRAYFTN)
 #define _COMPILER_NAME "CRAYFTN"
-#elif defined (__IBMC__]
+#elif defined (__IBMC__)
 #define _COMPILER_NAME "IBMXL"
 #endif
