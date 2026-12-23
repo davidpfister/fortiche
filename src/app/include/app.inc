@@ -163,24 +163,29 @@ module applibrary
         end if
     end subroutine
 
+    !> @brief The arguments of the running program, args(1) being its name.
+    !! They are read one by one, as the system or the Fortran runtime has split
+    !! them. The text given by GET_COMMAND cannot be split again reliably: the
+    !! shell has removed the quotes from it or, as gfortran does on Windows too,
+    !! the runtime has joined the arguments without them.
     function split_commandline_into_args0() result(args)
-        !private
-        character(:), allocatable   :: commandline
         type(argument), allocatable :: args(:)
         !private
-        integer :: length
+        character(:), allocatable   :: buffer
+        integer :: i, length
 
-        call get_command(length = length)
-#ifdef _WIN32
-        if (length > 8191) then 
-            write(*,*) '<!> The length of the command line exceeds the maximum length allowed on Windows system.'
-        end if
-#endif
-        allocate(character(length) :: commandline)
-        call get_command(command = commandline)
-        args = split_commandline_into_args1(commandline)
+        allocate(args(command_argument_count() + 1))
+        do i = 1, size(args)
+            call get_command_argument(i - 1, length=length)
+            if (allocated(buffer)) deallocate(buffer)
+            allocate(character(length) :: buffer)
+            if (length > 0) call get_command_argument(i - 1, value=buffer)
+            args(i)%chars = buffer
+        end do
     end function
 
+    !> @brief Splits a string into arguments; a # that starts an argument starts
+    !! a comment (see split_commandline_into_args3).
     function split_commandline_into_args1(commandline) result(args)
         character(*), intent(in)    :: commandline
         type(argument), allocatable :: args(:)
@@ -195,118 +200,151 @@ module applibrary
         !private
         character(1), allocatable   :: dummy(:)
 
-        args = split_commandline_into_args3(commandline, .true., dummy)
+        args = split_commandline_into_args3(commandline, removeHashComments, dummy)
     end function
 
-    !> @brief The following command line parsing algorithm is similar to the one
-    !! used by Microsoft. The rules used by Microsoft C/C++ code are 
-    !! Microsoft-specific. The runtime startup code uses these rules when 
-    !! interpreting arguments given on the operating system command line:
-    !!  - Arguments are delimited by white space, which is either a space or a tab.
-    !!  - The first argument (args[0]) is treated specially. It represents the program name. 
-    !!    Because it must be a valid pathname, parts surrounded by double quote marks (") 
-    !!    are allowed. The double quote marks aren't included in the args[0] output. 
-    !!    The parts surrounded by double quote marks prevent interpretation of a space or 
-    !!    tab character as the end of the argument. The later rules in this list don't apply.
-    !!  - A string surrounded by double quote marks is interpreted as a single argument, 
-    !!    which may contain white-space characters. A quoted string can be embedded in 
-    !!    an argument. The caret (^) isn't recognized as an escape character or delimiter. 
-    !!    Within a quoted string, a pair of double quote marks is interpreted as a single 
-    !!    escaped double quote mark. If the command line ends before a closing double quote 
-    !!    mark is found, then all the characters read so far are output as the last argument.
-    !!  - A double quote mark preceded by a backslash (\") is interpreted as a literal 
-    !!    double quote mark (").
-    !!  - Backslashes are interpreted literally, unless they immediately precede a double quote mark.
-    !!  - If an even number of backslashes is followed by a double quote mark, then one backslash (\) 
-    !!    is placed in the argv array for every pair of backslashes (\\), and the double quote mark 
-    !!    (") is interpreted as a string delimiter.
-    !!  - If an odd number of backslashes is followed by a double quote mark, then one backslash (\) 
-    !!    is placed in the argv array for every pair of backslashes (\\). The double quote mark is 
-    !!    interpreted as an escape sequence by the remaining backslash, causing a literal double 
-    !!    quote mark (") to be placed in argv.
-    !! @note The original code (in C#) can be found here: https://github.com/dotnet/roslyn/blob/46c8f4f56765e16b92759de8098494b36cfb84f5/src/Compilers/Core/Portable/InternalUtilities/CommandLineUtilities.cs
+    !> @brief Splits a string, such as a line of a response file, into arguments.
+    !! The result is the same on every platform. The rules are those of the
+    !! Microsoft C/C++ runtime:
+    !!  - Arguments are delimited by white space: spaces, tabs and line ends.
+    !!  - A string surrounded by double quote marks is part of a single argument,
+    !!    whatever white space it contains. It can be embedded in an argument.
+    !!    The quote marks are not included in the argument, and an empty pair
+    !!    of them gives an empty argument. Without a closing quote mark, the
+    !!    argument extends to the end of the string.
+    !!  - Within a quoted string, a pair of double quote marks is a single
+    !!    literal double quote mark.
+    !!  - Backslashes are literal, unless they immediately precede a double quote
+    !!    mark. Then every pair of them gives one backslash, and one left over
+    !!    makes the double quote mark literal.
+    !! The first argument is not special: the string holds no program name.
+    !!
+    !! With removeHashComments, a # at the start of an argument starts a comment,
+    !! up to the end of the line. Elsewhere, or in quotes, it is literal.
+    !!
+    !! Control characters and pipes are kept in the arguments; illegalChar lists
+    !! those found, once each, and is left unallocated when there is none.
     function split_commandline_into_args3(commandline, removeHashComments, illegalChar) result(args)
         character(*), intent(in)                :: commandline
         logical, intent(in)                     :: removeHashComments
         character(1), allocatable, intent(out)  :: illegalChar(:)
         type(argument), allocatable             :: args(:)
         !private
-        character(:), allocatable :: builder
-        integer :: i, j, k, n, quoteCount, slashCount
+        character(1), parameter :: SPACE = achar(32)
+        character(1), parameter :: BACKSLASH = achar(92)
+        character(1), parameter :: QUOTE = achar(34)
+        character(1), parameter :: HASH = achar(35)
+        character(1), parameter :: PIPE = achar(124)
+        character(1), parameter :: LF = achar(10)
+        character(*), parameter :: BLANKS = SPACE // achar(9) // LF // achar(13)
+        character(:), allocatable   :: buffer
+        type(argument), allocatable :: tmp(:)
         character(1) :: current
-        character(1), parameter :: SPACE = char(32)
-        character(1), parameter :: BACKSLASH = char(92)
-        character(1), parameter :: QUOTE = char(34)
-        character(1), parameter :: HASH = char(35)
-        character(1), parameter :: PIPE = char(124)
+        character(33) :: found  ! the 32 control characters and the pipe
+        integer :: i, j, k, n, nargs, nfound, slashes
+        logical :: quoted
 
         n = len(commandline)
-        i = 1; j = 1; quoteCount = 0; slashCount = 0
-        if (allocated(illegalChar)) deallocate(illegalChar)
-        allocate(args(0))
-
-        do while (i <= n)
-            do while (i <= n .and. commandline(i:i) == SPACE)
-                i = i + 1; if (i > n) exit
+        allocate(character(n) :: buffer)
+        nargs = 0
+        nfound = 0
+        allocate(args(8))
+        i = 1
+        do
+            do while (i <= n)
+                if (scan(commandline(i:i), BLANKS) == 0) exit
+                i = i + 1
             end do
-
             if (i > n) exit
-            if (commandline(i:i) == HASH .and. removeHashComments) exit
 
-            quoteCount = 0
-            j = 1
-            if (allocated(builder)) deallocate(builder)
-            allocate(character(len(commandline)) :: builder)
-            do k = 1, n
-                builder(k:k) = SPACE
-            end do
+            if (removeHashComments .and. commandline(i:i) == HASH) then
+                do while (i <= n)
+                    if (commandline(i:i) == LF) exit
+                    i = i + 1
+                end do
+                cycle
+            end if
 
-            do while (i <= n .and. (commandline(i:i) /= SPACE .or. mod(quoteCount, 2) /= 0))
+            ! One argument: its j characters are gathered in buffer.
+            j = 0
+            quoted = .false.
+            do while (i <= n)
                 current = commandline(i:i)
-                select_loop: select case (current)
+                if (.not. quoted .and. scan(current, BLANKS) > 0) exit
+                select case (current)
                 case (BACKSLASH)
-                    slashCount = 0
-                    do while (i <= n .and. commandline(i:i) == BACKSLASH)
-                        builder(j:j) = commandline(i:i); j = j + 1
-                        i = i + 1; if (i > n) exit
-                        slashCount = slashCount + 1
+                    slashes = 0
+                    do while (i <= n)
+                        if (commandline(i:i) /= BACKSLASH) exit
+                        slashes = slashes + 1
+                        i = i + 1
                     end do
-
-                    if (i >= n .or. commandLine(i:i) /= QUOTE) exit select_loop
-
-                    if (mod(slashCount, 2) == 0) then
-                        quoteCount = quoteCount + 1
-                    end if
-
-                    builder(j:j) = QUOTE; j = j + 1
-                    i = i + 1; if (i > n) exit
-                    exit select_loop
-                case (QUOTE)
-                    builder(j:j) = current; j = j + 1
-                    quoteCount = quoteCount + 1
-                    i = i + 1; if (i > n) exit
-                    exit select_loop
-                case default
-                    if ((iachar(current) >= 1 .and. iachar(current) <= 31) .or. current == PIPE) then
-                        if (.not. allocated(illegalChar)) illegalChar = current
+                    if (quote_at(i)) then
+                        buffer(j + 1:j + slashes / 2) = repeat(BACKSLASH, slashes / 2)
+                        j = j + slashes / 2
+                        if (mod(slashes, 2) /= 0) then
+                            j = j + 1
+                            buffer(j:j) = QUOTE
+                            i = i + 1
+                        end if
                     else
-                        builder(j:j) = current; j = j + 1
+                        buffer(j + 1:j + slashes) = repeat(BACKSLASH, slashes)
+                        j = j + slashes
                     end if
-                    i = i + 1; if (i > n) exit
-                    exit select_loop
-                end select select_loop
+                case (QUOTE)
+                    i = i + 1
+                    if (quoted .and. quote_at(i)) then
+                        j = j + 1
+                        buffer(j:j) = QUOTE
+                        i = i + 1
+                    else
+                        quoted = .not. quoted
+                    end if
+                case default
+                    if (iachar(current) < 32 .or. current == PIPE) then
+                        if (index(found(1:nfound), current) == 0) then
+                            nfound = nfound + 1
+                            found(nfound:nfound) = current
+                        end if
+                    end if
+                    j = j + 1
+                    buffer(j:j) = current
+                    i = i + 1
+                end select
             end do
 
-            if (quoteCount == 2 .and. builder(1:1) == QUOTE .and. builder(n:n) == QUOTE) then
-                builder(1:1) = SPACE
-                builder(n:n) = SPACE
-            end if
-
-            builder = trim(adjustl(builder(1:n)))
-            if (len(builder) > 0) then
-                args = [args, argument(builder)]
-            end if
+            if (nargs == size(args)) call resize(2 * nargs)
+            nargs = nargs + 1
+            args(nargs)%chars = buffer(1:j)
         end do
+        call resize(nargs)
+
+        if (nfound > 0) then
+            allocate(illegalChar(nfound))
+            do i = 1, nfound
+                illegalChar(i) = found(i:i)
+            end do
+        end if
+
+    contains
+
+        logical function quote_at(p)
+            integer, intent(in) :: p
+
+            quote_at = .false.
+            if (p <= n) quote_at = commandline(p:p) == QUOTE
+        end function
+
+        !> Gives args another size, keeping its first nargs elements.
+        subroutine resize(length)
+            integer, intent(in) :: length
+
+            allocate(tmp(length))
+            do k = 1, nargs
+                call move_alloc(args(k)%chars, tmp(k)%chars)
+            end do
+            call move_alloc(tmp, args)
+        end subroutine
     end function
 
     function get_username() result(username)
@@ -420,8 +458,8 @@ module applibrary
             end if
         end subroutine
 
-    !> s without the double quotes around it (app.inc leaves them in the
-    !! arguments it splits).
+    !> s without the double quotes around it. The arguments are split without
+    !! their quotes: this is for text from elsewhere.
     pure function unquoted(s) result(t)
         character(*), intent(in) :: s
         character(:), allocatable :: t
